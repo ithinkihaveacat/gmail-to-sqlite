@@ -3,7 +3,7 @@ import logging
 import os
 import signal
 import sys
-from typing import Any, Callable, List, Optional
+from typing import Any, List, Optional
 
 from gmail_to_sqlite import auth, db, sync
 from gmail_to_sqlite.constants import DEFAULT_WORKERS, LOG_FORMAT
@@ -177,7 +177,9 @@ def main() -> None:
                     credentials, args.message_id, check_shutdown=check_shutdown
                 )
             elif args.command == "sync-deleted-messages":
-                sync.sync_deleted_messages(credentials, check_shutdown=check_shutdown, query=args.query)
+                sync.sync_deleted_messages(
+                    credentials, check_shutdown=check_shutdown, query=args.query
+                )
 
             db_conn.close()
             logging.info("Operation completed successfully")

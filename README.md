@@ -1,5 +1,7 @@
 # Gmail to SQLite
 
+![Header](images/header.png)
+
 A robust Python application that syncs Gmail messages to a local SQLite database for analysis and archival purposes.
 
 ## Features
@@ -10,7 +12,7 @@ A robust Python application that syncs Gmail messages to a local SQLite database
 - **Robust Error Handling**: Automatic retries with exponential backoff
 - **Graceful Shutdown**: Handles interruption signals cleanly
 - **Type Safety**: Comprehensive type hints throughout the codebase
-- **Label Filtering**: Sync only messages with specific Gmail labels
+- **Query Filtering**: Sync only messages matching a Gmail search query (e.g., by label or sender)
 
 ## Installation
 

@@ -1,22 +1,25 @@
 import concurrent.futures
 import logging
 import socket
+import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional
 
 from googleapiclient.discovery import build
+from googleapiclient.errors import Error as GoogleApiError
 from googleapiclient.errors import HttpError
 from peewee import IntegrityError
 
 from . import db, message
 from .constants import (
+    API_NUM_RETRIES,
+    COLLECTION_LOG_INTERVAL,
     DEFAULT_WORKERS,
     GMAIL_API_VERSION,
     MAX_RESULTS_PER_PAGE,
     MAX_RETRY_ATTEMPTS,
-    RETRY_DELAY_SECONDS,
     PROGRESS_LOG_INTERVAL,
-    COLLECTION_LOG_INTERVAL,
+    RETRY_DELAY_SECONDS,
 )
 
 
@@ -24,6 +27,25 @@ class SyncError(Exception):
     """Custom exception for synchronization errors."""
 
     pass
+
+
+# Thread-local storage for Gmail API service instances
+_thread_local = threading.local()
+
+
+def _get_thread_service(credentials: Any) -> Any:
+    """
+    Gets or creates a Gmail API service for the current thread.
+
+    Args:
+        credentials: The credentials object for API authentication.
+
+    Returns:
+        The Gmail API service object for this thread.
+    """
+    if not hasattr(_thread_local, "service"):
+        _thread_local.service = _create_service(credentials)
+    return _thread_local.service
 
 
 def _fetch_message(
@@ -54,7 +76,10 @@ def _fetch_message(
 
         try:
             raw_msg = (
-                service.users().messages().get(userId="me", id=message_id).execute()
+                service.users()
+                .messages()
+                .get(userId="me", id=message_id)
+                .execute(num_retries=API_NUM_RETRIES)
             )
             return message.Message.from_raw(raw_msg, labels)
 
@@ -124,11 +149,16 @@ def get_labels(service: Any) -> Dict[str, str]:
     """
     try:
         labels = {}
-        response = service.users().labels().list(userId="me").execute()
+        response = (
+            service.users()
+            .labels()
+            .list(userId="me")
+            .execute(num_retries=API_NUM_RETRIES)
+        )
         for label in response.get("labels", []):
             labels[label["id"]] = label["name"]
         return labels
-    except Exception as e:
+    except (HttpError, GoogleApiError) as e:
         raise SyncError(f"Failed to retrieve labels: {e}")
 
 
@@ -146,7 +176,9 @@ def _create_service(credentials: Any) -> Any:
         SyncError: If service creation fails.
     """
     try:
-        return build("gmail", GMAIL_API_VERSION, credentials=credentials)
+        return build(
+            "gmail", GMAIL_API_VERSION, credentials=credentials, cache_discovery=False
+        )
     except Exception as e:
         raise SyncError(f"Failed to create Gmail service: {e}")
 
@@ -191,7 +223,12 @@ def get_message_ids_from_gmail(
             if query:
                 list_params["q"] = query
 
-            results = service.users().messages().list(**list_params).execute()
+            results = (
+                service.users()
+                .messages()
+                .list(**list_params)
+                .execute(num_retries=API_NUM_RETRIES)
+            )
             messages_page = results.get("messages", [])
 
             for m_info in messages_page:
@@ -281,6 +318,38 @@ def _detect_and_mark_deleted_messages(
         return None
 
 
+def _build_sync_query(
+    base_query: Optional[str],
+    full_sync: bool,
+    last: Any = None,
+    first: Any = None,
+) -> str:
+    """
+    Builds a single Gmail search query combining an optional user query with
+    incremental after/before timestamp filters.
+    """
+    base = (base_query or "").strip()
+    if full_sync:
+        return base
+
+    time_filters: List[str] = []
+    if last:
+        time_filters.append(f"after:{int(last.timestamp())}")
+    if first:
+        time_filters.append(f"before:{int(first.timestamp())}")
+
+    if not time_filters:
+        return base
+
+    time_clause = " OR ".join(time_filters)
+    if not base:
+        return time_clause
+
+    if len(time_filters) > 1:
+        return f"({base}) ({time_clause})"
+    return f"({base}) {time_clause}"
+
+
 def all_messages(
     credentials: Any,
     full_sync: bool = False,
@@ -308,40 +377,19 @@ def all_messages(
     try:
         service = _create_service(credentials)
         labels = get_labels(service)
-        all_message_ids = []
-        base_query = query if query else ""
 
-        if not full_sync:
-            # Fetch messages newer than the last indexed
-            last = db.last_indexed()
-            if last:
-                new_query = f"{base_query} after:{int(last.timestamp())}".strip()
-                logging.info(f"Fetching new messages with query: {new_query}")
-                all_message_ids.extend(
-                    get_message_ids_from_gmail(service, new_query, check_shutdown)
-                )
-
-            # Fetch messages older than the first indexed (backfill)
-            first = db.first_indexed()
-            if first:
-                old_query = f"{base_query} before:{int(first.timestamp())}".strip()
-                logging.info(f"Backfilling old messages with query: {old_query}")
-                all_message_ids.extend(
-                    get_message_ids_from_gmail(service, old_query, check_shutdown)
-                )
-
-            # If it's the very first sync, there's no last or first, so run with the base query
-            if not last and not first:
-                logging.info(f"Performing initial sync with query: {base_query}")
-                all_message_ids.extend(
-                    get_message_ids_from_gmail(service, base_query, check_shutdown)
-                )
+        if full_sync:
+            query_str = _build_sync_query(query, full_sync=True)
+            logging.info(f"Performing full sync with query: {query_str}")
         else:
-            # Full sync requested
-            logging.info(f"Performing full sync with query: {base_query}")
-            all_message_ids = get_message_ids_from_gmail(
-                service, base_query, check_shutdown
+            last = db.last_indexed()
+            first = db.first_indexed()
+            query_str = _build_sync_query(
+                query, full_sync=False, last=last, first=first
             )
+            logging.info(f"Fetching messages with query: {query_str}")
+
+        all_message_ids = get_message_ids_from_gmail(service, query_str, check_shutdown)
 
         if check_shutdown and check_shutdown():
             logging.info(
@@ -361,14 +409,11 @@ def all_messages(
             if check_shutdown and check_shutdown():
                 return False
 
-            service = _create_service(credentials)
+            service = _get_thread_service(credentials)
 
             try:
                 msg = _fetch_message(
-                    service,
-                    message_id,
-                    labels,
-                    check_interrupt=check_shutdown,
+                    service, message_id, labels, check_interrupt=check_shutdown
                 )
                 try:
                     db.create_message(msg)
@@ -398,7 +443,7 @@ def all_messages(
             }
 
             for future in concurrent.futures.as_completed(future_to_id):
-                if check_shutdown and check_shutdown() and not future.running():
+                if check_shutdown and check_shutdown():
                     continue
 
                 message_id = future_to_id[future]
@@ -422,9 +467,6 @@ def all_messages(
                     logging.error(
                         f"Message ID {message_id} generated an exception during future processing: {exc}"
                     )
-                    logging.error(
-                        f"Message ID {message_id} generated an exception during future processing: {exc}"
-                    )
 
         if check_shutdown and check_shutdown():
             logging.info("Sync process was interrupted. Partial results saved.")
@@ -433,15 +475,16 @@ def all_messages(
                 f"Total messages successfully synced: {total_synced_count} out of {len(all_message_ids)}"
             )
         return total_synced_count
-    finally:
-        pass
+    except Exception as e:
+        logging.error(f"Unexpected error during sync: {e}")
+        raise SyncError(f"Sync failed: {e}") from e
 
 
 def sync_deleted_messages(
-    credentials: Any, 
+    credentials: Any,
     check_shutdown: Optional[Callable[[], bool]] = None,
     query: Optional[str] = None,
-) -> None:
+) -> Optional[int]:
     """
     Compares message IDs in Gmail with those in the database and marks missing messages as deleted.
     This function only updates the is_deleted flag and doesn't download full message content.
@@ -467,7 +510,7 @@ def sync_deleted_messages(
             )
             return None
 
-        _detect_and_mark_deleted_messages(gmail_message_ids, check_shutdown)
+        return _detect_and_mark_deleted_messages(gmail_message_ids, check_shutdown)
     except Exception as e:
         logging.error(f"Error during deletion sync: {str(e)}")
         return None
@@ -497,31 +540,26 @@ def single_message(
             logging.info("Shutdown requested. Exiting gracefully.")
             return None
 
-        try:
-            msg = _fetch_message(
-                service,
-                message_id,
-                labels,
-                check_interrupt=check_shutdown,
-            )
-            if check_shutdown and check_shutdown():
-                logging.info(
-                    "Shutdown requested after message fetch. Exiting gracefully."
-                )
-                return None
+        msg = _fetch_message(
+            service,
+            message_id,
+            labels,
+            check_interrupt=check_shutdown,
+        )
+        if check_shutdown and check_shutdown():
+            logging.info("Shutdown requested after message fetch. Exiting gracefully.")
+            return None
 
-            try:
-                db.create_message(msg)
-                logging.info(
-                    f"Successfully synced message {msg.id} (Original ID: {message_id}) from {msg.timestamp}"
-                )
-            except IntegrityError as e:
-                logging.error(
-                    f"Could not process message {message_id} due to integrity error: {str(e)}"
-                )
-        except InterruptedError:
-            logging.info(f"Message fetch for {message_id} was interrupted")
-        except Exception as e:
-            logging.error(f"Failed to fetch message {message_id}: {str(e)}")
-    finally:
-        pass
+        try:
+            db.create_message(msg)
+            logging.info(
+                f"Successfully synced message {msg.id} (Original ID: {message_id}) from {msg.timestamp}"
+            )
+        except IntegrityError as e:
+            logging.error(
+                f"Could not process message {message_id} due to integrity error: {str(e)}"
+            )
+    except InterruptedError:
+        logging.info(f"Message fetch for {message_id} was interrupted")
+    except Exception as e:
+        logging.error(f"Failed to fetch message {message_id}: {str(e)}")
