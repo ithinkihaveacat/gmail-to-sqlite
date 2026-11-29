@@ -339,19 +339,12 @@ def all_messages(
     future_to_id = {}
 
     try:
-        query = []
-        if not full_sync:
-            last = db.last_indexed()
-            if last:
-                query.append(f"after:{int(last.timestamp())}")
-            first = db.first_indexed()
-            if first:
-                query.append(f"before:{int(first.timestamp())}")
-
         service = _create_service(credentials)
         labels = get_labels(service)
 
-        all_message_ids = get_message_ids_from_gmail(service, query, check_shutdown)
+        all_message_ids = get_message_ids_from_gmail(
+            service, check_shutdown=check_shutdown
+        )
 
         if check_shutdown and check_shutdown():
             logging.info(
@@ -361,8 +354,14 @@ def all_messages(
 
         if full_sync:
             _detect_and_mark_deleted_messages(all_message_ids, check_shutdown)
+            messages_to_sync = all_message_ids
+        else:
+            existing_ids = set(db.get_all_message_ids())
+            messages_to_sync = [
+                msg_id for msg_id in all_message_ids if msg_id not in existing_ids
+            ]
 
-        logging.info(f"Found {len(all_message_ids)} messages to sync.")
+        logging.info(f"Found {len(messages_to_sync)} messages to sync.")
 
         total_synced_count = 0
         processed_count = 0
@@ -401,7 +400,7 @@ def all_messages(
             executor = executor_instance
             future_to_id = {
                 executor.submit(thread_worker, msg_id): msg_id
-                for msg_id in all_message_ids
+                for msg_id in messages_to_sync
             }
 
             for future in concurrent.futures.as_completed(future_to_id):
@@ -416,10 +415,10 @@ def all_messages(
                             total_synced_count += 1
                     if (
                         processed_count % PROGRESS_LOG_INTERVAL == 0
-                        or processed_count == len(all_message_ids)
+                        or processed_count == len(messages_to_sync)
                     ):
                         logging.info(
-                            f"Processed {processed_count}/{len(all_message_ids)} messages..."
+                            f"Processed {processed_count}/{len(messages_to_sync)} messages..."
                         )
                 except concurrent.futures.CancelledError:
                     logging.info(
@@ -434,7 +433,7 @@ def all_messages(
             logging.info("Sync process was interrupted. Partial results saved.")
         else:
             logging.info(
-                f"Total messages successfully synced: {total_synced_count} out of {len(all_message_ids)}"
+                f"Total messages successfully synced: {total_synced_count} out of {len(messages_to_sync)}"
             )
         return total_synced_count
     except Exception as e:
